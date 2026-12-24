@@ -1,0 +1,175 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: App name
+        required: true
+        default: Code_Apk_Builder
+        type: string
+      package_id:
+        description: Package ID
+        required: true
+        default: com.code_apk_builder
+        type: string
+      version_name:
+        description: Version
+        required: true
+        default: "1.0"
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Create Android project
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          APP_ID: ${{ inputs.package_id }}
+          APP_VER: ${{ inputs.version_name }}
+        run: |
+          cat > "$RUNNER_TEMP/gen.py" <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          from pathlib import Path
+          from xml.sax.saxutils import quoteattr
+
+          name, package_id, version = (
+              os.environ[key] for key in ("APP_NAME", "APP_ID", "APP_VER")
+          )
+          if not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", package_id):
+              raise SystemExit("Package ID must look like com.yourname.app")
+          if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]*", version):
+              raise SystemExit("Version must contain only letters, numbers, '.', '_', '+', or '-'")
+          if not Path("index.html").is_file():
+              raise SystemExit("index.html is missing from the repository root")
+
+          output = Path("android")
+          main = output / "app/src/main"
+          shutil.copytree(
+              ".",
+              main / "assets/www",
+              ignore=shutil.ignore_patterns(".git", ".github", "android"),
+          )
+
+          def write_file(path, content):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(content, encoding="utf-8")
+
+          icon_attribute = ""
+          if Path("icon.png").is_file():
+              (main / "res/drawable").mkdir(parents=True, exist_ok=True)
+              shutil.copy("icon.png", main / "res/drawable/icon.png")
+              icon_attribute = 'android:icon="@drawable/icon"'
+
+          write_file(output / "settings.gradle", """
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          """)
+          write_file(output / "app/build.gradle", f"""
+          plugins {{ id 'com.android.application' version '8.5.2' }}
+          android {{
+              namespace 'app.shell'
+              compileSdk 34
+              defaultConfig {{
+                  applicationId '{package_id}'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode {os.environ['GITHUB_RUN_NUMBER']}
+                  versionName {json.dumps(version)}
+              }}
+          }}
+          """)
+          write_file(main / "AndroidManifest.xml", f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label={quoteattr(name)} {icon_attribute}
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name="app.shell.MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          """)
+          write_file(main / "java/app/shell/MainActivity.java", """
+          package app.shell;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> picker;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  setContentView(web);
+                  WebSettings settings = web.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setAllowFileAccess(true);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          if ("file".equals(request.getUrl().getScheme())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl())); }
+                          catch (Exception ignored) { }
+                          return true;
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                          if (picker != null) picker.onReceiveValue(null);
+                          picker = callback;
+                          try { startActivityForResult(params.createIntent(), 1); }
+                          catch (Exception e) { picker = null; return false; }
+                          return true;
+                      }
+                  });
+                  web.loadUrl("file:///android_asset/www/index.html");
+              }
+
+              @Override protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request == 1 && picker != null) {
+                      picker.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                      picker = null;
+                  }
+              }
+
+              @Override public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
+          }
+          """)
+          PY
+          python3 "$RUNNER_TEMP/gen.py"
+
+      - name: Build debug APK
+        run: gradle -p android assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
